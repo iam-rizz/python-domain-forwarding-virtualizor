@@ -154,6 +154,10 @@ class TUIRenderer:
             branch = tree.add(label)
             branch.add(f"URL: {profile.api_url}")
             branch.add(f"API Key: {profile.api_key[:8]}...")
+            if profile.ca_cert:
+                branch.add(f"TLS check: on, using {profile.ca_cert}")
+            elif not profile.get_tls_verify():
+                branch.add("TLS check: [red]off[/red]")
 
         self._console.print(tree)
 

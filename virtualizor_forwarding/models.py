@@ -11,7 +11,7 @@ import ipaddress
 import json
 from dataclasses import dataclass, field, asdict
 from enum import Enum
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Tuple, Union
 
 
 class Protocol(Enum):
@@ -47,6 +47,13 @@ class HostProfile:
     api_url: str
     api_key: str
     api_pass: str  # Base64 encoded
+    verify_tls: bool = True
+    ca_cert: Optional[str] = None  # Path to a PEM file, for self-signed panels
+
+    def get_tls_verify(self) -> Union[bool, str]:
+        """Return the certificate setting in the form requests expects."""
+        # Only an explicit false turns checking off, not null or an empty value
+        return self.ca_cert or (self.verify_tls is not False)
 
     def get_decoded_pass(self) -> str:
         """Decode and return API password."""
@@ -58,18 +65,31 @@ class HostProfile:
 
     @classmethod
     def create(
-        cls, name: str, api_url: str, api_key: str, api_pass: str
+        cls,
+        name: str,
+        api_url: str,
+        api_key: str,
+        api_pass: str,
+        verify_tls: bool = True,
+        ca_cert: Optional[str] = None,
     ) -> "HostProfile":
         """Create HostProfile with encoded password."""
         encoded_pass = base64.b64encode(api_pass.encode("utf-8")).decode("utf-8")
-        return cls(name=name, api_url=api_url, api_key=api_key, api_pass=encoded_pass)
+        return cls(
+            name=name,
+            api_url=api_url,
+            api_key=api_key,
+            api_pass=encoded_pass,
+            verify_tls=verify_tls,
+            ca_cert=ca_cert,
+        )
 
-    def to_dict(self) -> Dict[str, str]:
+    def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, str]) -> "HostProfile":
+    def from_dict(cls, data: Dict[str, Any]) -> "HostProfile":
         """Create from dictionary."""
         return cls(**data)
 

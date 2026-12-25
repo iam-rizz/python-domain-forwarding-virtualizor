@@ -60,7 +60,7 @@ CLI tool for managing domain/port forwarding in Virtualizor VPS environments wit
 | **Connection Testing** | Test all hosts at once with API response time display |
 | **CRUD Operations** | Easily add, edit, and delete forwarding rules |
 | **Batch Operations** | Import/export rules in JSON format |
-| **Secure Config** | Passwords stored with base64 encoding |
+| **Secure Config** | TLS certificates checked by default, config file readable only by its owner |
 | **Python 3.8-3.13** | Compatible with various Python versions |
 | **Interactive Mode** | Step-by-step mode for beginners |
 | **JSON Output** | Export data in JSON format for scripting |
@@ -142,6 +142,30 @@ vf config add myhost --url "https://panel.com:4083/index.php" --key "apikey" --p
 # Set as default
 vf config add myhost --url "https://panel.com:4083/index.php" --key "apikey" --pass "password" --default
 ```
+
+#### Panels with a Self-Signed Certificate
+
+The panel's certificate is checked on every connection. If your panel uses a self-signed certificate, copy that certificate (PEM format) from the panel server and use it for this host:
+
+```bash
+# New host
+vf config add myhost --url "https://panel.com:4083/index.php" --key "apikey" --pass "password" --ca-cert panel.pem
+
+# Host that is already configured
+vf config set-tls myhost --ca-cert panel.pem
+
+# Turn checking off (not recommended)
+vf config set-tls myhost --insecure
+
+# Back to the default
+vf config set-tls myhost --verify
+```
+
+The host name or IP address in the API URL must be listed in the certificate's Subject Alternative Name (SAN). If it isn't, install a certificate on the panel that lists it, for example from Let's Encrypt. A certificate from a public CA doesn't need `--ca-cert`.
+
+With `--insecure`, anyone on the network between you and the panel can steal the API key and password. `http://` URLs have the same problem and are refused without it.
+
+> **Upgrading from 1.0.7 or older:** those versions never checked the certificate. A host with a self-signed certificate stops working until you run `vf config set-tls`. If a host uses an `http://` URL, remove it and add it again with the panel's `https://` URL.
 
 #### Manage Host Profiles
 
@@ -305,7 +329,7 @@ vf batch import -v 103 -f rules.json --dry-run
 
 ## Configuration File
 
-Config file is stored at `~/.config/virtualizor-forwarding/config.json`:
+Config file is stored at `~/.config/virtualizor-forwarding/config.json`. It contains your API credentials (base64 is an encoding, not encryption), so only its owner can read it (mode 0600 on Linux and macOS):
 
 ```json
 {
@@ -484,6 +508,17 @@ vf -H production forward list -v 103
 1. Ensure API URL is correct (including port 4083)
 2. Check network connection to server
 3. Make sure firewall is not blocking
+
+### TLS Certificate Check Failed
+
+```
+✗ TLS certificate check failed
+```
+
+**Solution:**
+1. For a self-signed certificate, see [Panels with a Self-Signed Certificate](#panels-with-a-self-signed-certificate)
+2. For a host name mismatch, use a host name listed in the certificate's SAN, or install a certificate that lists yours
+3. If the certificate was fine before, someone may be intercepting the connection
 
 ### Authentication Error
 

@@ -6,7 +6,9 @@ Handles all communication with the Virtualizor API.
 
 from __future__ import annotations
 
-from typing import Dict, List, Any, Optional
+import os
+import ssl
+from typing import Dict, Iterator, List, Any, Optional
 import requests
 import urllib3
 
@@ -31,28 +33,87 @@ class AuthenticationError(APIError):
     """Authentication related errors."""
 
 
+def _error_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Walk through an error and the errors that caused it."""
+    queue: List[BaseException] = [exc]
+    seen = set()
+    while queue:
+        item = queue.pop(0)
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        yield item
+        reason = getattr(item, "reason", None)  # Where urllib3 keeps the cause
+        linked = (item.__cause__, item.__context__, reason, *item.args)
+        queue.extend(e for e in linked if isinstance(e, BaseException))
+
+
+def _is_certificate_error(exc: BaseException) -> bool:
+    """Check for a failed certificate check (urllib3 1.26 has its own class)."""
+    return (
+        isinstance(exc, ssl.SSLCertVerificationError)
+        or type(exc).__name__ == "CertificateError"
+    )
+
+
+def _describe_error(exc: BaseException) -> str:
+    """
+    Describe a network error without quoting the library's message.
+
+    That message can contain the request URL, which holds the API credentials.
+    """
+    for item in _error_chain(exc):
+        reason = getattr(item, "verify_message", None) or getattr(
+            item, "strerror", None
+        )
+        if reason:
+            return str(reason)
+        if _is_certificate_error(item):
+            return str(item)  # Contains only host names
+    return type(exc).__name__
+
+
 class VirtualizorClient:
     """Client for Virtualizor API communication."""
 
     DEFAULT_TIMEOUT = 30
 
-    def __init__(self, host_profile: HostProfile, verify_ssl: bool = False) -> None:
+    def __init__(
+        self, host_profile: HostProfile, verify_ssl: Optional[bool] = None
+    ) -> None:
         """
         Initialize client with host profile.
 
         Args:
             host_profile: HostProfile containing API credentials.
-            verify_ssl: Whether to verify SSL certificates. Default False
-                       for self-signed certificates common in Virtualizor panels.
+            verify_ssl: Whether to verify SSL certificates. Default None uses
+                       the setting of the host profile, which is on unless
+                       the host opted out.
+
+        Raises:
+            APIError: If the connection would be unprotected without an opt-out,
+                     or the CA certificate file is missing.
         """
         self._profile = host_profile
         self._base_url = host_profile.api_url
         self._api_key = host_profile.api_key
         self._api_pass = host_profile.get_decoded_pass()
-        self._verify_ssl = verify_ssl
+        self._verify_ssl = (
+            host_profile.get_tls_verify() if verify_ssl is None else verify_ssl
+        )
+
+        if self._verify_ssl and not self._base_url.lower().startswith("https://"):
+            raise APIError(
+                "API URL must start with https://, otherwise the API key and "
+                "password are sent unencrypted.\n"
+                "Use --insecure with 'vf config add' or 'vf config set-tls' "
+                "to allow it anyway."
+            )
+        if isinstance(self._verify_ssl, str) and not os.path.isfile(self._verify_ssl):
+            raise APIError(f"CA certificate file not found: {self._verify_ssl}")
 
         # Suppress SSL warnings only when verification is disabled
-        if not verify_ssl:
+        if not self._verify_ssl:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     def _build_url(self, action: str, **params: Any) -> str:
@@ -101,41 +162,76 @@ class VirtualizorClient:
                     data=data,
                     timeout=self.DEFAULT_TIMEOUT,
                     verify=self._verify_ssl,
+                    allow_redirects=False,
                 )
             else:
                 response = requests.get(
-                    url, timeout=self.DEFAULT_TIMEOUT, verify=self._verify_ssl
+                    url,
+                    timeout=self.DEFAULT_TIMEOUT,
+                    verify=self._verify_ssl,
+                    allow_redirects=False,
                 )
 
             response.raise_for_status()
+            if response.status_code >= 300:
+                raise APIError(
+                    f"Unexpected redirect (HTTP {response.status_code}) "
+                    f"from {self._base_url}\n"
+                    "Please check the API URL and credentials."
+                )
             return response.json()
 
-        except requests.exceptions.Timeout as exc:
+        except APIError:
+            raise
+        # The library's messages contain the URL with the credentials. Never
+        # quote them, and use "from None" to keep them out of tracebacks.
+        except requests.exceptions.Timeout:
             raise APIConnectionError(
                 "Connection timeout. Please check:\n"
                 "  - Network connectivity\n"
                 "  - API URL is correct\n"
                 "  - Server is responding"
-            ) from exc
+            ) from None
+        except requests.exceptions.SSLError as exc:
+            is_certificate = any(map(_is_certificate_error, _error_chain(exc)))
+            title = "TLS certificate check" if is_certificate else "TLS connection"
+            message = (
+                f"{title} failed:\n"
+                f"  URL: {self._base_url}\n"
+                f"  Error: {_describe_error(exc)}"
+            )
+            if is_certificate and self._verify_ssl is True:
+                message += (
+                    "\nIf the panel uses a self-signed certificate, run:\n"
+                    f"  vf config set-tls {self._profile.name} --ca-cert FILE"
+                )
+            raise APIConnectionError(message) from None
         except requests.exceptions.ConnectionError as exc:
             raise APIConnectionError(
                 f"Failed to connect to API:\n"
                 f"  URL: {self._base_url}\n"
-                f"  Error: {exc}\n"
+                f"  Error: {_describe_error(exc)}\n"
                 "Please verify the API URL and network connectivity."
-            ) from exc
+            ) from None
         except requests.exceptions.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 401:
                 raise AuthenticationError(
                     "Authentication failed. Please verify:\n"
                     "  - API Key is correct\n"
                     "  - API Password is correct"
-                ) from exc
-            raise APIError(f"HTTP error: {exc}") from exc
+                ) from None
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            raise APIError(f"HTTP error {status} from {self._base_url}") from None
         except requests.exceptions.JSONDecodeError as exc:
             raise APIError("Invalid JSON response from API") from exc
         except Exception as exc:
-            raise APIError(f"API request failed: {exc}") from exc
+            message = f"API request failed: {_describe_error(exc)}"
+            if type(exc) is OSError:  # How requests reports a missing CA bundle
+                message += (
+                    "\nIf REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE is set, "
+                    "check that the file exists."
+                )
+            raise APIError(message) from None
 
     def test_connection(self) -> bool:
         """

@@ -309,3 +309,97 @@ class TestConfigManager:
         assert len(all_hosts) == 2
         assert "prod" in all_hosts
         assert "staging" in all_hosts
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+class TestConfigPermissions:
+    """The config file holds credentials, so only its owner may read it."""
+
+    @pytest.fixture(autouse=True)
+    def common_umask(self):
+        """Use the common umask that leaves new files world-readable."""
+        old = os.umask(0o022)
+        yield
+        os.umask(old)
+
+    @staticmethod
+    def _mode(path):
+        return os.stat(path).st_mode & 0o777
+
+    def test_new_file_and_directory(self, tmp_path):
+        """New files are 0600 and the new directory is 0700."""
+        path = tmp_path / "virtualizor-forwarding" / "config.json"
+        ConfigManager(config_path=str(path)).save(Config())
+        assert self._mode(path) == 0o600
+        assert self._mode(path.parent) == 0o700
+
+    def test_save_tightens_existing_file(self, tmp_path):
+        """Saving fixes a file created by an older version."""
+        path = tmp_path / "config.json"
+        path.write_text("{}")
+        path.chmod(0o644)
+        ConfigManager(config_path=str(path)).save(Config())
+        assert self._mode(path) == 0o600
+
+    def test_load_tightens_existing_file(self, tmp_path):
+        """Loading is enough to fix a file created by an older version."""
+        path = tmp_path / "config.json"
+        path.write_text("{}")
+        path.chmod(0o644)
+        ConfigManager(config_path=str(path)).load()
+        assert self._mode(path) == 0o600
+
+    def test_failed_chmod_keeps_config_usable(self, tmp_path, monkeypatch):
+        """A file whose mode can't be changed still loads and saves."""
+        path = tmp_path / "config.json"
+        path.write_text('{"default_host": "prod"}')
+        path.chmod(0o644)
+
+        def fail(*args, **kwargs):
+            raise PermissionError("not the owner")
+
+        monkeypatch.setattr(os, "chmod", fail)
+        manager = ConfigManager(config_path=str(path))
+        assert manager.load().default_host == "prod"
+        manager.save()
+        assert json.loads(path.read_text())["default_host"] == "prod"
+
+
+class TestSetTLS:
+    """Tests for changing the certificate setting of a saved host."""
+
+    @pytest.fixture
+    def manager(self, tmp_path):
+        """Config with one saved host."""
+        manager = ConfigManager(config_path=str(tmp_path / "config.json"))
+        manager.add_host(
+            "prod",
+            HostProfile.create("prod", "https://example.com:4083/", "key", "pass"),
+        )
+        return manager
+
+    def test_set_ca_cert(self, manager):
+        """The CA file is saved and the credentials are kept."""
+        manager.set_tls("prod", verify_tls=True, ca_cert="/etc/panel.pem")
+        host = manager.load().hosts["prod"]
+        assert host.get_tls_verify() == "/etc/panel.pem"
+        assert host.get_decoded_pass() == "pass"
+
+    def test_turn_off_and_on(self, manager):
+        """Checking can be turned off and on again."""
+        manager.set_tls("prod", verify_tls=False)
+        assert manager.load().hosts["prod"].get_tls_verify() is False
+        manager.set_tls("prod", verify_tls=True)
+        assert manager.load().hosts["prod"].get_tls_verify() is True
+
+    def test_failed_save_keeps_the_file(self, manager):
+        """A value that can't be saved must not destroy the credentials."""
+        with pytest.raises(ConfigError):
+            manager.set_tls("prod", verify_tls=True, ca_cert=Path("/etc/panel.pem"))
+        saved = ConfigManager(config_path=str(manager.config_path)).load()
+        assert saved.hosts["prod"].get_decoded_pass() == "pass"
+
+    def test_unknown_host(self, manager):
+        """Unknown hosts raise an error."""
+        with pytest.raises(ConfigError):
+            manager.set_tls("missing", verify_tls=False)
