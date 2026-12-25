@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json as json_module
+import os
 import sys
 import time
+from dataclasses import replace
 from typing import Optional, List
 
 from . import __version__, __author__, __github__, __telegram__, __forum__, __email__
@@ -33,6 +35,8 @@ _HELP_JSON_OUTPUT = "Output result in JSON format"
 _HELP_PROTOCOL = "Forwarding protocol: HTTP, HTTPS, or TCP"
 _HELP_DOMAIN = "Domain name or hostname for HTTP/HTTPS forwarding"
 _HELP_DEST_IP = "Destination IP address (VM internal IP)"
+_HELP_CA_CERT = "PEM file to check the panel's certificate against (self-signed panels)"
+_HELP_INSECURE = "Turn off certificate checking and allow http:// (not recommended)"
 
 # Warning messages
 _MSG_NO_HOSTS = "No hosts configured. Use 'vf config add' to add one first."
@@ -82,7 +86,20 @@ class CLI:
                 )
                 sys.exit(1)
 
-        return VirtualizorClient(profile)
+        return self._create_client(profile)
+
+    @staticmethod
+    def _create_client(profile: HostProfile) -> VirtualizorClient:
+        """Create API client and warn if the connection is not protected."""
+        client = VirtualizorClient(profile)
+        if not profile.get_tls_verify():
+            # stderr keeps --json output valid
+            print(
+                f"Warning: certificate checking is off for host '{profile.name}'. "
+                "Others on the network can steal the API key and password.",
+                file=sys.stderr,
+            )
+        return client
 
     def run(self, args: Optional[List[str]] = None) -> int:
         """
@@ -210,6 +227,9 @@ class CLI:
             "--pass", dest="password", required=True, help="API Password"
         )
         add_parser.add_argument("--default", action="store_true", help="Set as default")
+        add_tls = add_parser.add_mutually_exclusive_group()
+        add_tls.add_argument("--ca-cert", metavar="FILE", help=_HELP_CA_CERT)
+        add_tls.add_argument("--insecure", action="store_true", help=_HELP_INSECURE)
         add_parser.set_defaults(func=self._cmd_config_add)
 
         # config remove
@@ -225,6 +245,21 @@ class CLI:
         default_parser = config_sub.add_parser("set-default", help="Set default host")
         default_parser.add_argument("name", help=_HELP_HOST_PROFILE)
         default_parser.set_defaults(func=self._cmd_config_set_default)
+
+        # config set-tls
+        tls_parser = config_sub.add_parser(
+            "set-tls", help="Change how a host's certificate is checked"
+        )
+        tls_parser.add_argument("name", help=_HELP_HOST_PROFILE)
+        tls_group = tls_parser.add_mutually_exclusive_group(required=True)
+        tls_group.add_argument(
+            "--verify",
+            action="store_true",
+            help="Check against the public CAs (default)",
+        )
+        tls_group.add_argument("--ca-cert", metavar="FILE", help=_HELP_CA_CERT)
+        tls_group.add_argument("--insecure", action="store_true", help=_HELP_INSECURE)
+        tls_parser.set_defaults(func=self._cmd_config_set_tls)
 
         # config test
         test_parser = config_sub.add_parser("test", help="Test host connection(s)")
@@ -408,7 +443,10 @@ class CLI:
             api_url=args.url,
             api_key=args.key,
             api_pass=args.password,
+            verify_tls=not args.insecure,
+            ca_cert=self._resolve_path(args.ca_cert),
         )
+        self._create_client(profile)  # Rejects invalid TLS settings before saving
         self._config_manager.add_host(args.name, profile)
 
         if args.default:
@@ -438,6 +476,23 @@ class CLI:
         self._config_manager.set_default(args.name)
         self._tui.print_success(f"Default host set to '{args.name}'")
         return 0
+
+    def _cmd_config_set_tls(self, args: argparse.Namespace) -> int:
+        """Handle config set-tls command."""
+        profile = replace(
+            self._config_manager.get_host(args.name),
+            verify_tls=not args.insecure,
+            ca_cert=self._resolve_path(args.ca_cert),
+        )
+        self._create_client(profile)  # Rejects invalid TLS settings before saving
+        self._config_manager.set_tls(args.name, profile.verify_tls, profile.ca_cert)
+        self._tui.print_success(f"TLS setting of host '{args.name}' updated")
+        return 0
+
+    @staticmethod
+    def _resolve_path(path: Optional[str]) -> Optional[str]:
+        """Make a path absolute, so it works from any directory."""
+        return os.path.abspath(os.path.expanduser(path)) if path else None
 
     def _cmd_config_test(self, args: argparse.Namespace) -> int:
         """Handle config test command."""
@@ -478,7 +533,7 @@ class CLI:
         for host_name, profile in config.hosts.items():
             start_time = time.time()
             try:
-                client = VirtualizorClient(profile)
+                client = self._create_client(profile)
                 client.test_connection()
                 elapsed = (time.time() - start_time) * 1000  # ms
                 results.append((host_name, True, None, elapsed))
@@ -570,19 +625,20 @@ class CLI:
         status_filter: Optional[VMStatus] = None,
     ) -> Optional[List]:
         """Fetch VMs from a single host, return None on error."""
-        with self._tui.show_spinner(f"Fetching VMs from '{host_name}'..."):
-            try:
-                client = VirtualizorClient(profile)
+        try:
+            # Outside the spinner, which redirects stderr to stdout
+            client = self._create_client(profile)
+            with self._tui.show_spinner(f"Fetching VMs from '{host_name}'..."):
                 vm_manager = VMManager(client)
                 return vm_manager.list_all(status_filter)
-            except AuthenticationError:
-                self._tui.print_error(
-                    f"Authentication failed for '{host_name}'. Skipping..."
-                )
-                return None
-            except APIError as e:
-                self._tui.print_error(f"Failed to fetch from '{host_name}': {e}")
-                return None
+        except AuthenticationError:
+            self._tui.print_error(
+                f"Authentication failed for '{host_name}'. Skipping..."
+            )
+            return None
+        except APIError as e:
+            self._tui.print_error(f"Failed to fetch from '{host_name}': {e}")
+            return None
 
     def _collect_vms_for_json(
         self, vms: List, host_name: str, all_vms_data: List

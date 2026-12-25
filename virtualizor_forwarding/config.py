@@ -7,11 +7,14 @@ Handles loading, saving, and managing multi-host configurations.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import List, Optional
 
 from .models import Config, HostProfile
+
+logger = logging.getLogger(__name__)
 
 
 class ConfigError(Exception):
@@ -50,7 +53,26 @@ class ConfigManager:
 
     def _ensure_config_dir(self) -> None:
         """Ensure configuration directory exists."""
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
+        self._config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    @staticmethod
+    def _open_private(path: str, flags: int) -> int:
+        """Create files that only the owner can read (opener for open())."""
+        return os.open(path, flags, 0o600)
+
+    def _restrict_permissions(self) -> None:
+        """Fix the mode of a config file created by an older version."""
+        try:
+            if self._config_path.stat().st_mode & 0o077:
+                os.chmod(self._config_path, 0o600)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(
+                "Other users may be able to read the API credentials in %s: %s",
+                self._config_path,
+                e,
+            )
 
     def load(self) -> Config:
         """
@@ -65,6 +87,8 @@ class ConfigManager:
         if not self._config_path.exists():
             self._config = Config()
             return self._config
+
+        self._restrict_permissions()
 
         try:
             with open(self._config_path, "r", encoding="utf-8") as f:
@@ -97,9 +121,14 @@ class ConfigManager:
             self._config = Config()
 
         try:
+            # Serialize first: an error here must not leave a truncated file
+            content = json.dumps(self._config.to_dict(), indent=2)
             self._ensure_config_dir()
-            with open(self._config_path, "w", encoding="utf-8") as f:
-                json.dump(self._config.to_dict(), f, indent=2)
+            self._restrict_permissions()
+            with open(
+                self._config_path, "w", encoding="utf-8", opener=self._open_private
+            ) as f:
+                f.write(content)
         except Exception as e:
             raise ConfigError(f"Failed to save configuration: {e}")
 
@@ -208,6 +237,25 @@ class ConfigManager:
             raise ConfigError(f"Host profile '{name}' does not exist.")
 
         self._config.default_host = name
+        self.save()
+
+    def set_tls(
+        self, name: str, verify_tls: bool, ca_cert: Optional[str] = None
+    ) -> None:
+        """
+        Change how the certificate of a host is checked.
+
+        Args:
+            name: Name of the host profile.
+            verify_tls: Whether to check the certificate.
+            ca_cert: Path to a CA certificate file, or None for the public CAs.
+
+        Raises:
+            ConfigError: If host doesn't exist.
+        """
+        profile = self.get_host(name)
+        profile.verify_tls = verify_tls
+        profile.ca_cert = ca_cert
         self.save()
 
     def get_default(self) -> Optional[HostProfile]:

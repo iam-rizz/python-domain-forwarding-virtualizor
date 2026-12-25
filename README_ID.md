@@ -60,7 +60,7 @@ CLI tool untuk mengelola domain/port forwarding di lingkungan VPS Virtualizor de
 | **Connection Testing** | Test semua host sekaligus dengan tampilan API response time |
 | **CRUD Operations** | Add, edit, delete forwarding rules dengan mudah |
 | **Batch Operations** | Import/export rules dalam format JSON |
-| **Secure Config** | Password tersimpan dengan encoding base64 |
+| **Secure Config** | Sertifikat TLS diperiksa secara default, file config hanya bisa dibaca pemiliknya |
 | **Python 3.8-3.13** | Kompatibel dengan berbagai versi Python |
 | **Interactive Mode** | Mode step-by-step untuk pemula |
 | **JSON Output** | Export data dalam format JSON untuk scripting |
@@ -142,6 +142,30 @@ vf config add myhost --url "https://panel.com:4083/index.php" --key "apikey" --p
 # Dengan set sebagai default
 vf config add myhost --url "https://panel.com:4083/index.php" --key "apikey" --pass "password" --default
 ```
+
+#### Panel dengan Sertifikat Self-Signed
+
+Sertifikat panel diperiksa di setiap koneksi. Jika panel Anda memakai sertifikat self-signed, salin sertifikat itu (format PEM) dari server panel dan pakai untuk host ini:
+
+```bash
+# Host baru
+vf config add myhost --url "https://panel.com:4083/index.php" --key "apikey" --pass "password" --ca-cert panel.pem
+
+# Host yang sudah dikonfigurasi
+vf config set-tls myhost --ca-cert panel.pem
+
+# Matikan pemeriksaan (tidak disarankan)
+vf config set-tls myhost --insecure
+
+# Kembali ke default
+vf config set-tls myhost --verify
+```
+
+Nama host atau alamat IP di URL API harus tercantum di Subject Alternative Name (SAN) sertifikat. Jika tidak, pasang sertifikat di panel yang mencantumkannya, misalnya dari Let's Encrypt. Sertifikat dari CA publik tidak memerlukan `--ca-cert`.
+
+Dengan `--insecure`, siapa pun di jaringan antara Anda dan panel bisa mencuri API key dan password. URL `http://` punya masalah yang sama dan ditolak tanpa opsi ini.
+
+> **Upgrade dari 1.0.7 atau lebih lama:** versi tersebut tidak pernah memeriksa sertifikat. Host dengan sertifikat self-signed berhenti berfungsi sampai Anda menjalankan `vf config set-tls`. Jika host memakai URL `http://`, hapus lalu tambahkan lagi dengan URL `https://` panel.
 
 #### Kelola Host Profiles
 
@@ -305,7 +329,7 @@ vf batch import -v 103 -f rules.json --dry-run
 
 ## File Konfigurasi
 
-Config file disimpan di `~/.config/virtualizor-forwarding/config.json`:
+Config file disimpan di `~/.config/virtualizor-forwarding/config.json`. File ini berisi kredensial API Anda (base64 adalah encoding, bukan enkripsi), jadi hanya pemiliknya yang bisa membacanya (mode 0600 di Linux dan macOS):
 
 ```json
 {
@@ -484,6 +508,17 @@ vf -H production forward list -v 103
 1. Pastikan URL API benar (termasuk port 4083)
 2. Cek koneksi network ke server
 3. Pastikan firewall tidak memblokir
+
+### Pemeriksaan Sertifikat TLS Gagal
+
+```
+✗ TLS certificate check failed
+```
+
+**Solusi:**
+1. Untuk sertifikat self-signed, lihat [Panel dengan Sertifikat Self-Signed](#panel-dengan-sertifikat-self-signed)
+2. Untuk nama host yang tidak cocok, pakai nama host yang tercantum di SAN sertifikat, atau pasang sertifikat yang mencantumkan nama Anda
+3. Jika sebelumnya sertifikat tidak bermasalah, mungkin ada yang mencegat koneksi
 
 ### Authentication Error
 

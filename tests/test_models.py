@@ -138,6 +138,28 @@ class TestHostProfile:
         assert profile.api_url == "https://example.com:4083/index.php"
 
 
+class TestHostProfileTLS:
+    """Tests for the certificate setting of a host profile."""
+
+    def test_old_config_is_checked(self):
+        """Profiles saved by older versions have no TLS fields."""
+        profile = HostProfile.from_dict(
+            {"name": "a", "api_url": "https://a", "api_key": "k", "api_pass": "p"}
+        )
+        assert profile.get_tls_verify() is True
+
+    @pytest.mark.parametrize("value", [None, 0, "", "false"])
+    def test_only_false_turns_checking_off(self, value):
+        """Odd values in an edited config file keep checking on."""
+        profile = HostProfile("a", "https://a", "k", "p", verify_tls=value)
+        assert profile.get_tls_verify() is True
+
+    def test_round_trip(self):
+        """The TLS fields survive saving and loading."""
+        profile = HostProfile.create("a", "https://a", "k", "p", verify_tls=False)
+        assert HostProfile.from_dict(profile.to_dict()).get_tls_verify() is False
+
+
 class TestConfig:
     """Tests for Config dataclass."""
 
